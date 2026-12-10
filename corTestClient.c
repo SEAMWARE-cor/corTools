@@ -1510,6 +1510,10 @@ int main(int argC, char* argV[])
   // broker's § 6.3.4 415 gate otherwise rejects a geo+json POST body).
   corRestAcceptGeoJsonInputSet(true);
 
+  // ... and a notification of any other media type: an NGSIv2 custom notification's text/plain payload, or whatever
+  // Content-Type its template gives it - dumped as a string ("body": "...")
+  corRestAcceptAnyInputSet(true);
+
   // --httpsKey + --httpsCertificate → serve notifications over TLS
   if ((ftHttpsKey != NULL) && (ftHttpsCert != NULL))
   {
