@@ -1129,7 +1129,7 @@ static bool getAccumulate(void)
 // -----------------------------------------------------------------------------
 //
 // MQTT subscriber — runs in its own thread, accumulates received messages
-// into the same dumpArray under verb="MQTT", url=<topic>, body=<payload>.
+// into the same dumpArray under verb="MQTT", url=<topic>, body=<payload> - and retain=true for a retained message.
 //
 static void mqttOnConnect(struct mosquitto* m, void* ud, int rc)
 {
@@ -1172,6 +1172,10 @@ static void mqttOnMessage(struct mosquitto* m, void* ud, const struct mosquitto_
   CorNode* entry = corTreeObject(NULL, NULL);
   corTreeChildAdd(entry, corTreeString(NULL, "verb", "MQTT"));
   corTreeChildAdd(entry, corTreeString(NULL, "url", msg->topic ? msg->topic : ""));
+
+  // A retained message: the broker kept it (published with the retain flag) and gives it to a subscription made later
+  if (msg->retain)
+    corTreeChildAdd(entry, corTreeBoolean(NULL, "retain", true));
 
   // Try to parse payload as JSON; fall back to a string body.
   char* payloadStr = (char*) malloc(msg->payloadlen + 1);
