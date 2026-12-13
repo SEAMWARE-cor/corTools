@@ -102,6 +102,7 @@ unsigned short ftPort       = 7701;
 bool           ftFg         = true;
 unsigned short ftPostStatus = 200;     // status returned for accumulate POSTs; override with --status
 unsigned int   ftDelayMs    = 0;       // sleep before responding — for timeout tests
+int            ftThreads    = 2;       // the HTTP server's threads - a --delay holds one of them, so a slow receiver needs many
 bool           ftDiscard    = false;   // POSTs counted, not kept - a benchmark's receiver
 //
 // ftMqttSubscribed - set when the MQTT SUBACK arrives, read by GET /mqttReady.
@@ -172,6 +173,7 @@ static CorArg ftArgV[] =
   { "--foreground",      "-fg", CorArgBool,   _vp &ftFg,         CorArgOpt, _vp true, _vp false, _vp true, "run in foreground" },
   { "--status",          "-s",  CorArgUShort, _vp &ftPostStatus, CorArgOpt, _vp 200,   _vp 100, _vp 599, "HTTP status for accumulate POSTs (misbehave mode)" },
   { "--delay",           NULL,  CorArgUInt,   _vp &ftDelayMs,    CorArgOpt, _vp 0, _vp 0, _vp 600000, "sleep N ms before responding (timeout tests)" },
+  { "--threads",         NULL,  CorArgInt,    _vp &ftThreads,    CorArgOpt, _vp 2, _vp 1, _vp 1024, "the HTTP server's threads - a --delay holds one, so a slow benchmark receiver needs as many as the requests it should hold at once" },
   { "--discard",         NULL,  CorArgBool,   _vp &ftDiscard,    CorArgOpt, _vp false, _vp false, _vp true, "POSTs counted (GET /count), not kept - a benchmark's notification receiver" },
   { "--mqttPort",        NULL,  CorArgUShort, _vp &ftMqttPort,   CorArgOpt, _vp 0, _vp 0, _vp 65535, "MQTT broker port to subscribe to (0 = disabled)" },
   { "--mqttTopic",       NULL,  CorArgString, _vp &ftMqttTopic,  CorArgOpt, _vp "#",   NULL,  NULL,      "MQTT topic to subscribe (default '#')" },
@@ -1024,6 +1026,9 @@ static bool postAccumulate(void)
     ++dumpCount;
     pthread_mutex_unlock(&dumpMutex);
 
+    if (ftDelayMs > 0)                           // a slow receiver: --delay holds the answer here too
+      usleep(ftDelayMs * 1000);
+
     corRest.out.httpStatusCode = ftPostStatus;
     return true;
   }
@@ -1537,7 +1542,7 @@ int main(int argC, char* argV[])
   //
   ftBridgesLoad();
 
-  if (corRestInit(ftServices, ftServiceCount, ftPort, 2) != 0)
+  if (corRestInit(ftServices, ftServiceCount, ftPort, ftThreads) != 0)
   {
     fprintf(stderr, "corTestClient: corRestInit failed on port %u\n", ftPort);
     return 1;
