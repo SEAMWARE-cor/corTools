@@ -20,6 +20,11 @@
 # corTestClient serves HTTP (corRest) - so corLibs builds this repo after every lib, and installs the
 # tools into corLibs/bin, beside corTest.
 #
+#   make unit-test       the unit tests of the three (T=<text>: only those with the text in <file>.<test>)
+#   make test-san        ... under the address and undefined-behaviour sanitizers
+#   make test-valgrind   ... under valgrind
+#   make coverage        ... and the lines of each source file they ran
+#
 # Every library is a SIBLING repo - `-I..` and `../<name>/lib<name>.a` is the layout, and it is part of
 # the build contract rather than a convenience.
 #
@@ -128,6 +133,57 @@ $(OBJDIR)/corMongoDrop: corMongoDrop.c $(OBJDIR)/.flags
 	$(CC) $(CFLAGS) $(MONGOC_FLAGS) -o $@ $< $(MONGOC_LIBS)
 
 #
+# corToolsTest - the unit tests: test/<tool>Test.c, one per tool, with the tool's source in it, and the runner every cor
+# library uses for its own (corBase/corUnitTest.c - in no archive). libmongoc is not linked: corMongoDrop's tests have
+# functions of their own in its place (test/fake/mongoc), so they run where it is not installed, and reach no MongoDB.
+# fakeBridge.so: the bridge plugin that corTestClient hosts in its tests.
+#
+TEST          = $(OBJDIR)/corToolsTest
+TEST_SOURCES  = $(wildcard test/*Test.c)
+TEST_OBJECTS  = $(TEST_SOURCES:%.c=$(OBJDIR)/%.o) $(OBJDIR)/test/corUnitTest.o
+TEST_PLUGIN   = $(OBJDIR)/test/fakeBridge.so
+TEST_FLAGS    = $(CFLAGS) -Itest/fake -DTEST_PLUGIN='"$(CURDIR)/$(TEST_PLUGIN)"'
+
+$(OBJDIR)/test/%.o: test/%.c $(OBJDIR)/.flags
+	@mkdir -p $(@D)
+	$(CC) $(TEST_FLAGS) -c $< -o $@
+
+$(OBJDIR)/test/corUnitTest.o: ../corBase/corUnitTest.c $(OBJDIR)/.flags
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -c $< -o $@
+
+$(TEST_PLUGIN): test/fakeBridge.c $(OBJDIR)/.flags
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -fPIC -shared -o $@ $<
+
+$(TEST): $(TEST_OBJECTS) $(COR_LIBS) $(TEST_PLUGIN)
+	$(CC) -o $@ $(TEST_OBJECTS) $(LIBS) -lmosquitto $(TEST_LDFLAGS)
+
+unit-test: $(TEST)
+	$(TEST) $(T)
+
+test-san:
+	$(MAKE) BUILD=san EXTRA_CFLAGS="$(EXTRA_CFLAGS) -g -U_FORTIFY_SOURCE -fsanitize=address,undefined -fno-sanitize-recover=undefined" \
+	        TEST_LDFLAGS="-fsanitize=address,undefined" obj/san/corToolsTest
+	obj/san/corToolsTest $(T)
+
+#
+# COR_TREE_HEAP=malloc: corTree's own heap reserves 64 GB, and valgrind would look through all of it for pointers
+#
+test-valgrind: $(TEST)
+	COR_TREE_HEAP=malloc valgrind -q --suppressions=test/valgrind.supp --leak-check=full --errors-for-leak-kinds=definite,indirect --error-exitcode=9 $(TEST) $(T)
+
+coverage:
+	@rm -rf obj/cov/test/*.gcda
+	$(MAKE) BUILD=cov EXTRA_CFLAGS="$(EXTRA_CFLAGS) --coverage -O0" TEST_LDFLAGS=--coverage obj/cov/corToolsTest
+	obj/cov/corToolsTest > obj/cov/test.log || { cat obj/cov/test.log; exit 1; }
+	@for f in corRequest corTestClient corMongoDrop; do                                                         \
+	   gcov -n -o obj/cov/test/$${f}Test.o test/$${f}Test.c 2> /dev/null | grep -A1 "^File '\(.*/\)\?$$f.c'" |  \
+	   sed -n "s!^Lines executed:\([0-9.]*\)% of \([0-9]*\)!\1 \2 $$f.c!p";                                   \
+	 done | sort -n | awk '{ hit += $$1 * $$2 / 100; all += $$2; printf "%6.1f %%  %4d  %s\n", $$1, $$2, $$3 }    \
+	                       END { printf "%6.1f %%  %4d  all\n", 100 * hit / all, all }'
+
+#
 # install - into bin/, where corLibs picks the tools up (corLibs/bin, beside corTest)
 #
 install: all
@@ -145,6 +201,6 @@ clean:
 
 FORCE:
 
-.PHONY: all install i di ci cdi debug clean FORCE
+.PHONY: all unit-test test-san test-valgrind coverage install i di ci cdi debug clean FORCE
 
--include $(wildcard obj/*/*.d)
+-include $(wildcard obj/*/*.d obj/*/test/*.d)
