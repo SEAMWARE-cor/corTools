@@ -21,6 +21,7 @@
 #include <unistd.h>
 #include <signal.h>
 #include <pthread.h>
+#include <time.h>                                  // nanosleep
 
 #include <mosquitto.h>
 
@@ -35,7 +36,7 @@
 #include "corTree/corTreeClone.h"
 #include "corTree/corTreeFree.h"
 #include "corAlloc/corAlloc.h"
-#include "corAlloc/corAlloc.h"
+#include "corAlloc/corAllocStrdup.h"
 #include "corLog/corLog.h"
 #include "corBase/corFileRead.h"                   // corFileRead
 #include "corJson/corJsonParse.h"                 // corJsonParse
@@ -59,7 +60,7 @@ static int     dumpCount     = 0;
 static int     probeCount    = 0;        // sourceIdentity discovery probes seen (kept OUT of dumpArray)
 
 //
-// dumpMutex - guards dumpArray + dumpCount, on every path that touches them.
+// dumpMutex - guards dumpArray + dumpCount + probeCount, on every path that touches them.
 //
 // corTestClient is thread-per-connection: two notifications in flight at once run
 // dumpAccumulate on two threads, and GET /dump renders and consumes the list while
@@ -90,7 +91,8 @@ typedef struct FtStub
   struct FtStub*  next;
 } FtStub;
 
-static FtStub* ftStubs = NULL;
+static FtStub*         ftStubs     = NULL;
+static pthread_mutex_t ftStubMutex = PTHREAD_MUTEX_INITIALIZER;    // guards ftStubs: a request is on a thread of its own
 
 
 
@@ -214,11 +216,61 @@ static void dumpInit(void)
 //
 static void dumpDrain(void)
 {
-  if (dumpArray != NULL)
-    corTreeFree(dumpArray);
+  corTreeFree(dumpArray);
 
   dumpArray = corTreeArray(NULL, NULL);
   dumpCount = 0;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// dumpAdd - an entry at the end of the accumulator, on whatever thread it came in
+//
+static void dumpAdd(CorNode* entry)
+{
+  pthread_mutex_lock(&dumpMutex);
+  corTreeChildAdd(dumpArray, entry);
+  ++dumpCount;
+  pthread_mutex_unlock(&dumpMutex);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// msSleep - usleep takes microseconds, in 32 bits
+//
+static void msSleep(long long ms)
+{
+  struct timespec ts = { ms / 1000, (ms % 1000) * 1000000 };
+
+  if (ms > 0)
+    nanosleep(&ts, NULL);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// valueRender - a node's value as JSON text, without its name and what follows it; in the request's memory
+//
+static char* valueRender(CorNode* nodeP)
+{
+  char*    savedName = nodeP->name;
+  CorNode* savedNext = nodeP->next;
+
+  nodeP->name = NULL;
+  nodeP->next = NULL;
+
+  char* rendered = (char*) corAlloc(&corRest.kalloc, corJsonFastRenderSize(nodeP) + 1);
+
+  corJsonFastRender(nodeP, rendered);
+  nodeP->name = savedName;
+  nodeP->next = savedNext;
+
+  return rendered;
 }
 
 
@@ -246,16 +298,7 @@ static int ftBridgeSampleIn(const char* bridgeName, const char* endpoint, const 
   if (publishTime > 0)
     corTreeChildAdd(entry, corTreeInteger(NULL, "publishTime", (long long) publishTime));
 
-  //
-  // dumpMutex, like every other path that touches dumpArray - and this one is
-  // reached from a transport thread, which is the case it exists for.
-  //
-  pthread_mutex_lock(&dumpMutex);
-  if (dumpArray == NULL)
-    dumpArray = corTreeArray(NULL, NULL);
-  corTreeChildAdd(dumpArray, entry);
-  ++dumpCount;
-  pthread_mutex_unlock(&dumpMutex);
+  dumpAdd(entry);
 
   return BRIDGE_OK;
 }
@@ -352,12 +395,7 @@ static int ftBridgeServiceRequest(const char* bridgeName,
   if (publishTime > 0)
     corTreeChildAdd(entry, corTreeInteger(NULL, "publishTime", (long long) publishTime));
 
-  pthread_mutex_lock(&dumpMutex);
-  if (dumpArray == NULL)
-    dumpArray = corTreeArray(NULL, NULL);
-  corTreeChildAdd(dumpArray, entry);
-  ++dumpCount;
-  pthread_mutex_unlock(&dumpMutex);
+  dumpAdd(entry);
 
   //
   // ⛔ The requestId is NOT written into the dump. It is the transport's own
@@ -365,11 +403,11 @@ static int ftBridgeServiceRequest(const char* bridgeName,
   // asserted on it would be asserting on how many requests happened to precede
   // this one.
   //
-  char* reply = ftServiceReplyLookup(endpoint);
+  char* reply = (endpoint != NULL) ? ftServiceReplyLookup(endpoint) : NULL;
 
   if (reply == NULL)
   {
-    COR_W("corTestClient: asked on '%s' with no answer set - the request stands unanswered", endpoint);
+    COR_W("corTestClient: asked on '%s' with no answer set - the request stands unanswered", (endpoint != NULL) ? endpoint : "?");
     return BRIDGE_OK;
   }
 
@@ -407,7 +445,7 @@ static void ftBridgeLog(int severity, const char* fileName, int lineNo, const ch
   default:                  sev = 'T';  break;
   }
 
-  corLogOut((char*) fileName, lineNo, (char*) funcName, sev, -1, "%s", msg);
+  corLogOut((char*) fileName, lineNo, (char*) funcName, sev, (sev == 'T') ? 1 : -1, "%s", msg);   // 1: this program's trace level
 }
 
 
@@ -444,12 +482,7 @@ static int ftBridgeQualifiedIn(const char* bridgeName,
   if (publishTime > 0)
     corTreeChildAdd(entry, corTreeInteger(NULL, "publishTime", (long long) publishTime));
 
-  pthread_mutex_lock(&dumpMutex);
-  if (dumpArray == NULL)
-    dumpArray = corTreeArray(NULL, NULL);
-  corTreeChildAdd(dumpArray, entry);
-  ++dumpCount;
-  pthread_mutex_unlock(&dumpMutex);
+  dumpAdd(entry);
 
   return BRIDGE_OK;
 }
@@ -499,8 +532,11 @@ static void ftBridgeTopicsCarry(BridgeDriver* driverP, const char* configFile)
   if ((driverP->channelAdd == NULL) || (configFile == NULL))
     return;
 
-  if (corFileRead((char*) "", (char*) configFile, &buf, &bufLen) != 0)
+  if (corFileRead((char*) ((configFile[0] == '/') ? "" : "."), (char*) configFile, &buf, &bufLen) != 0)
+  {
+    COR_W("corTestClient: cannot read the bridge configuration file '%s' - no endpoints carried", configFile);
     return;
+  }
 
   //
   // Its own buffer. This runs BEFORE corRestInit, so corRest.corJsonP is still
@@ -518,14 +554,29 @@ static void ftBridgeTopicsCarry(BridgeDriver* driverP, const char* configFile)
 
   if (treeP == NULL)
   {
-    corAllocBufferReset(&kalloc, true);
+    COR_W("corTestClient: the bridge configuration file '%s' is not JSON - no endpoints carried", configFile);
+    corAllocBufferReset(&kalloc, false);
+    free(buf);
     return;
   }
 
-  CorNode* bridgeP  = corTreeLookup(treeP, (driverP->alias != NULL) ? driverP->alias : "dds");
-  CorNode* ngsildP  = (bridgeP != NULL) ? corTreeLookup(bridgeP, "ngsild") : NULL;
-  CorNode* topicsP  = (ngsildP != NULL) ? corTreeLookup(ngsildP, "topics") : NULL;
-  CorNode* servicesP = (ngsildP != NULL) ? corTreeLookup(ngsildP, "services") : NULL;
+  const char* alias     = (driverP->alias != NULL) ? driverP->alias : "dds";
+  CorNode*    bridgeP   = corTreeLookup(treeP, alias);
+  CorNode*    ngsildP   = (bridgeP != NULL) ? corTreeLookup(bridgeP, "ngsild") : NULL;
+  CorNode*    topicsP   = (ngsildP != NULL) ? corTreeLookup(ngsildP, "topics") : NULL;
+  CorNode*    servicesP = (ngsildP != NULL) ? corTreeLookup(ngsildP, "services") : NULL;
+
+  if ((topicsP != NULL) && (topicsP->type != CorObject))
+  {
+    COR_W("corTestClient: '%s': \"topics\" of bridge '%s' is not an object - no topics carried", configFile, alias);
+    topicsP = NULL;
+  }
+
+  if ((servicesP != NULL) && (servicesP->type != CorObject))
+  {
+    COR_W("corTestClient: '%s': \"services\" of bridge '%s' is not an object - no services served", configFile, alias);
+    servicesP = NULL;
+  }
 
   for (CorNode* entryP = (topicsP != NULL) ? topicsP->value.head : NULL; entryP != NULL; entryP = entryP->next)
   {
@@ -534,7 +585,7 @@ static void ftBridgeTopicsCarry(BridgeDriver* driverP, const char* configFile)
     // the far end both publishes and listens.
     //
     if (driverP->channelAdd(entryP->name, BridgeChannelTopic, BridgeDirectionBoth) != BRIDGE_OK)
-      COR_W("corTestClient: bridge '%s' would not carry '%s'", driverP->alias, entryP->name);
+      COR_W("corTestClient: bridge '%s' would not carry '%s'", alias, entryP->name);
   }
 
   //
@@ -549,17 +600,18 @@ static void ftBridgeTopicsCarry(BridgeDriver* driverP, const char* configFile)
   const BridgeServer* serverP = (driverP->serverIface != NULL) ? driverP->serverIface() : NULL;
 
   if ((servicesP != NULL) && ((serverP == NULL) || (serverP->serviceServe == NULL)))
-    COR_W("corTestClient: bridge '%s' has services configured but cannot serve them", driverP->alias);
+    COR_W("corTestClient: bridge '%s' has services configured but cannot serve them", alias);
   else if (servicesP != NULL)
   {
     for (CorNode* entryP = servicesP->value.head; entryP != NULL; entryP = entryP->next)
     {
       if (serverP->serviceServe(entryP->name, ftBridgeServiceRequest) != BRIDGE_OK)
-        COR_W("corTestClient: bridge '%s' would not serve '%s'", driverP->alias, entryP->name);
+        COR_W("corTestClient: bridge '%s' would not serve '%s'", alias, entryP->name);
     }
   }
 
-  corAllocBufferReset(&kalloc, true);
+  corAllocBufferReset(&kalloc, false);
+  free(buf);
 }
 
 
@@ -575,15 +627,13 @@ static void ftBridgesLoad(void)
 
   corPluginSetBaseDir("/opt/seamware/plugins", "SEAMWARE_PLUGIN_DIR");
 
-  char buf[512];
-  strncpy(buf, ftBridges, sizeof(buf) - 1);
-  buf[sizeof(buf) - 1] = 0;
-
   char* saveptr = NULL;
-  char* token   = strtok_r(buf, ",", &saveptr);
 
-  while ((token != NULL) && (ftBridgeCount < BRIDGES_MAX))
+  for (char* token = strtok_r(ftBridges, ",", &saveptr); token != NULL; token = strtok_r(NULL, ",", &saveptr))
   {
+    if (ftBridgeCount == BRIDGES_MAX)
+      COR_X(1, "corTestClient: more than %d bridges", BRIDGES_MAX);
+
     char path[512];
     char openErr[512];
 
@@ -592,10 +642,7 @@ static void ftBridgesLoad(void)
     BridgeRegisterFunc registerFunc = (BridgeRegisterFunc) corPluginOpen(path, "bridgeRegister", openErr, sizeof(openErr));
 
     if (registerFunc == NULL)
-    {
       COR_X(1, "corTestClient: bridge plugin '%s' (%s): %s", token, path, openErr);
-      return;
-    }
 
     BridgeDriver* driverP = &ftBridgeV[ftBridgeCount];
 
@@ -617,8 +664,6 @@ static void ftBridgesLoad(void)
     ftBridgeTopicsCarry(driverP, ftBridgeConfig);
 
     COR_I("corTestClient: hosting bridge '%s'", (driverP->alias != NULL) ? driverP->alias : token);
-
-    token = strtok_r(NULL, ",", &saveptr);
   }
 }
 
@@ -652,30 +697,15 @@ static bool postBridgePublish(void)
     return true;
   }
 
-  //
-  // The payload goes on the wire as the application's own JSON, so the member
-  // name and the sibling link come off for the render - see
-  // bridgeRequestsBeforeWrite in the broker, where the same two things bit.
-  //
-  static char   rendered[16384];
-  char*         savedName = payloadP->name;
-  CorNode*      savedNext = payloadP->next;
-
-  payloadP->name = NULL;
-  payloadP->next = NULL;
-  corJsonFastRender(payloadP, rendered);
-  payloadP->name = savedName;
-  payloadP->next = savedNext;
-
   BridgeDriver* driverP = ftBridgeDriverLookup("dds");
 
-  if ((driverP == NULL) || (driverP->publish == NULL))
+  if (driverP->publish == NULL)
   {
     corRest.out.httpStatusCode = 501;
     return true;
   }
 
-  corRest.out.httpStatusCode = (driverP->publish(endpointP->value.s, rendered) == BRIDGE_OK) ? 204 : 502;
+  corRest.out.httpStatusCode = (driverP->publish(endpointP->value.s, valueRender(payloadP)) == BRIDGE_OK) ? 204 : 502;
 
   return true;
 }
@@ -728,10 +758,7 @@ static void dumpAccumulate(void)
   else if (corRest.in.payload != NULL && corRest.in.payloadSize > 0)
     corTreeChildAdd(entry, corTreeString(NULL, "body", corRest.in.payload));
 
-  pthread_mutex_lock(&dumpMutex);
-  corTreeChildAdd(dumpArray, entry);
-  dumpCount++;
-  pthread_mutex_unlock(&dumpMutex);
+  dumpAdd(entry);
 }
 
 
@@ -744,7 +771,7 @@ static bool getDump(void)
 {
   pthread_mutex_lock(&dumpMutex);
 
-  if (dumpArray == NULL || dumpCount == 0)
+  if (dumpCount == 0)
   {
     // Return empty array
     corRest.out.payload     = (char*) "[]";
@@ -860,7 +887,10 @@ static bool getProbeCount(void)
 {
   char* buf = (char*) corAlloc(&corRest.kalloc, 16);
 
+  pthread_mutex_lock(&dumpMutex);
   snprintf(buf, 16, "%d", probeCount);
+  pthread_mutex_unlock(&dumpMutex);
+
   corRest.out.payload     = buf;
   corRest.out.payloadSize = strlen(buf);
 
@@ -873,17 +903,11 @@ static bool getProbeCount(void)
 //
 // getDie - GET /die — exit the process
 //
+// At once, and with no answer: the connection is closed - and once the client sees that, the port is free.
+//
 static bool getDie(void)
 {
-  corRest.out.httpStatusCode = 200;
-  corRest.out.payload        = (char*) "bye";
-  corRest.out.payloadSize    = 3;
-
-  // Schedule exit after the response is sent
-  // (MHD_RESPMEM_MUST_COPY means corRest copies the buffer before we exit)
   _exit(0);
-
-  return true;  // unreachable
 }
 
 
@@ -891,6 +915,8 @@ static bool getDie(void)
 // -----------------------------------------------------------------------------
 //
 // ftStubMatch - first stub matching the verb (exact) and path (substring)
+//
+// Caller holds ftStubMutex.
 //
 static FtStub* ftStubMatch(const char* verb, const char* path)
 {
@@ -912,27 +938,37 @@ static FtStub* ftStubMatch(const char* verb, const char* path)
 //
 static bool stubServe(void)
 {
+  char* body = NULL;                             // a copy: a DELETE /mock/reply may come during the delay
+  int   delayMs;
+
+  pthread_mutex_lock(&ftStubMutex);
+
   FtStub* s = ftStubMatch(corRest.in.verbString, corRest.in.urlPath);
   if (s == NULL)
+  {
+    pthread_mutex_unlock(&ftStubMutex);
     return false;
+  }
+
+  corRest.out.httpStatusCode = s->status;
+  delayMs                    = s->delayMs;
+
+  if (s->body != NULL)
+    body = corAllocStrdup(&corRest.kalloc, s->body);
+
+  pthread_mutex_unlock(&ftStubMutex);
 
   // Per-path delay — lets a test time out ONLY a specific endpoint (e.g. the
   // sourceIdentity probe) without the global --delay slowing the forwards too.
-  if (s->delayMs > 0)
-    usleep(s->delayMs * 1000);
+  msSleep(delayMs);
 
-  corRest.out.httpStatusCode = s->status;
-
-  if (s->body != NULL)
+  if (body != NULL)
   {
-    int   n   = strlen(s->body);
-    char* buf = (char*) corAlloc(&corRest.kalloc, n + 1);
-    memcpy(buf, s->body, n + 1);
-    corRest.out.payload     = buf;
-    corRest.out.payloadSize = n;
+    corRest.out.payload     = body;
+    corRest.out.payloadSize = strlen(body);
   }
 
-  COR_T(1, "stub served: %s %s -> %d (bodyLen=%d)", s->verb, corRest.in.urlPath, s->status, s->body ? (int) strlen(s->body) : 0);
+  COR_T(1, "stub served: %s %s -> %d (bodyLen=%d)", corRest.in.verbString, corRest.in.urlPath, corRest.out.httpStatusCode, corRest.out.payloadSize);
   return true;
 }
 
@@ -943,7 +979,7 @@ static bool stubServe(void)
 // postMockReply - POST /mock/reply — program a stubbed response
 //
 // Body: { "verb": "POST", "path": "/attrs/", "status": 207, "body": {...} }
-// verb/path/status default to "POST" / "/" / 200; body is optional.
+// verb/path/status default to "POST" / "/" / 200; body is optional. A status no answer can have is a 400.
 //
 static bool postMockReply(void)
 {
@@ -961,27 +997,31 @@ static bool postMockReply(void)
   CorNode* bodyP  = corTreeLookup(tree, "body");
   CorNode* rawP   = corTreeLookup(tree, "raw"); // verbatim body (e.g. malformed JSON for a 502 test)
 
+  if ((statusP != NULL) && (statusP->type == CorInt) && ((statusP->value.i < 200) || (statusP->value.i > 599)))
+  {
+    corRest.out.httpStatusCode = 400;
+    return true;
+  }
+
   FtStub* s = (FtStub*) calloc(1, sizeof(FtStub));
   s->verb    = strdup(((verbP != NULL) && (verbP->type == CorString)) ? verbP->value.s : "POST");
   s->path    = strdup(((pathP != NULL) && (pathP->type == CorString)) ? pathP->value.s : "/");
   s->status  = ((statusP != NULL) && (statusP->type == CorInt)) ? (int) statusP->value.i : 200;
-  s->delayMs = ((delayP  != NULL) && (delayP->type  == CorInt)) ? (int) delayP->value.i : 0;
+  s->delayMs = ((delayP  != NULL) && (delayP->type  == CorInt)) ? (int) ((delayP->value.i > 3600000) ? 3600000 : delayP->value.i) : 0;   // an hour, at most
   s->body    = NULL;
 
   if ((rawP != NULL) && (rawP->type == CorString))
     s->body = strdup(rawP->value.s);
   else if (bodyP != NULL)
-  {
-    bodyP->name = NULL;   // render the value alone, not  "body": {...}
-    int n = corJsonFastRenderSize(bodyP) + 1;
-    s->body = (char*) malloc(n);
-    corJsonFastRender(bodyP, s->body);
-  }
-
-  s->next = ftStubs;
-  ftStubs = s;
+    s->body = strdup(valueRender(bodyP));
 
   COR_T(1, "stub programmed: %s <path-contains %s> -> %d", s->verb, s->path, s->status);
+
+  pthread_mutex_lock(&ftStubMutex);
+  s->next = ftStubs;
+  ftStubs = s;
+  pthread_mutex_unlock(&ftStubMutex);
+
   corRest.out.httpStatusCode = 201;
   return true;
 }
@@ -994,6 +1034,7 @@ static bool postMockReply(void)
 //
 static bool deleteMockReply(void)
 {
+  pthread_mutex_lock(&ftStubMutex);
   while (ftStubs != NULL)
   {
     FtStub* next = ftStubs->next;
@@ -1003,9 +1044,30 @@ static bool deleteMockReply(void)
     free(ftStubs);
     ftStubs = next;
   }
+  pthread_mutex_unlock(&ftStubMutex);
 
   corRest.out.httpStatusCode = 204;
   return true;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// problemDetails - the body of --status 4xx/5xx
+//
+// An NGSI-LD ProblemDetails, so that a broker's forward-failure surfacing has something spec-shaped
+// to log, or to give as the "reason" in notCreated entries.
+//
+static void problemDetails(void)
+{
+  char* buf = (char*) corAlloc(&corRest.kalloc, 256);
+
+  corRest.out.payload     = buf;
+  corRest.out.payloadSize = snprintf(buf, 256,
+                                     "{\"type\":\"https://uri.etsi.org/ngsi-ld/errors/InternalError\","
+                                     "\"title\":\"Mock Error\","
+                                     "\"detail\":\"corTestClient configured with --status %u\"}", ftPostStatus);
 }
 
 
@@ -1026,8 +1088,7 @@ static bool postAccumulate(void)
     ++dumpCount;
     pthread_mutex_unlock(&dumpMutex);
 
-    if (ftDelayMs > 0)                           // a slow receiver: --delay holds the answer here too
-      usleep(ftDelayMs * 1000);
+    msSleep(ftDelayMs);                          // a slow receiver: --delay holds the answer here too
 
     corRest.out.httpStatusCode = ftPostStatus;
     return true;
@@ -1036,8 +1097,7 @@ static bool postAccumulate(void)
   dumpAccumulate();
   COR_T(1, "POST %s received (total: %d, status=%u, delay=%ums)", corRest.in.urlPath, dumpCount, ftPostStatus, ftDelayMs);
 
-  if (ftDelayMs > 0)
-    usleep(ftDelayMs * 1000);
+  msSleep(ftDelayMs);
 
   // A programmed stub (POST /mock/reply) wins over the --status fallback.
   if (stubServe())
@@ -1045,21 +1105,8 @@ static bool postAccumulate(void)
 
   corRest.out.httpStatusCode = ftPostStatus;
 
-  //
-  // For 4xx/5xx responses, emit an NGSI-LD ProblemDetails body so coraine's
-  // forward-failure surfacing has something spec-shaped to log / include
-  // as the "reason" in notCreated entries.
-  //
   if (ftPostStatus >= 400)
-  {
-    static char errBuf[256];
-    snprintf(errBuf, sizeof(errBuf),
-             "{\"type\":\"https://uri.etsi.org/ngsi-ld/errors/InternalError\","
-             "\"title\":\"Mock Error\","
-             "\"detail\":\"corTestClient configured with --status %u\"}", ftPostStatus);
-    corRest.out.payload     = errBuf;
-    corRest.out.payloadSize = strlen(errBuf);
-  }
+    problemDetails();
 
   return true;
 }
@@ -1095,14 +1142,17 @@ static bool getAccumulate(void)
   }
 
   if (isProbe)
-    probeCount++;
+  {
+    pthread_mutex_lock(&dumpMutex);
+    ++probeCount;
+    pthread_mutex_unlock(&dumpMutex);
+  }
   else
     dumpAccumulate();
   COR_T(1, "GET %s received (probe=%d total: %d, status=%u, delay=%ums)",
         corRest.in.urlPath, isProbe, dumpCount, ftPostStatus, ftDelayMs);
 
-  if (ftDelayMs > 0)
-    usleep(ftDelayMs * 1000);
+  msSleep(ftDelayMs);
 
   // A programmed stub (POST /mock/reply) wins over the --status fallback.
   if (stubServe())
@@ -1111,15 +1161,7 @@ static bool getAccumulate(void)
   corRest.out.httpStatusCode = (ftPostStatus == 201) ? 200 : ftPostStatus;
 
   if (ftPostStatus >= 400)
-  {
-    static char errBuf[256];
-    snprintf(errBuf, sizeof(errBuf),
-             "{\"type\":\"https://uri.etsi.org/ngsi-ld/errors/InternalError\","
-             "\"title\":\"Mock Error\","
-             "\"detail\":\"corTestClient configured with --status %u\"}", ftPostStatus);
-    corRest.out.payload     = errBuf;
-    corRest.out.payloadSize = strlen(errBuf);
-  }
+    problemDetails();
   else
   {
     corRest.out.payload     = (char*) "[]";
@@ -1136,6 +1178,13 @@ static bool getAccumulate(void)
 // MQTT subscriber — runs in its own thread, accumulates received messages
 // into the same dumpArray under verb="MQTT", url=<topic>, body=<payload> - and retain=true for a retained message.
 //
+static void mqttGiveUp(const char* what, const char* why)
+{
+  fprintf(stderr, "corTestClient: MQTT, port %d: %s: %s\n", ftMqttPort, what, why);
+  fflush(stderr);
+  ftMqttFailed = true;
+}
+
 static void mqttOnConnect(struct mosquitto* m, void* ud, int rc)
 {
   (void) ud;
@@ -1147,26 +1196,30 @@ static void mqttOnConnect(struct mosquitto* m, void* ud, int rc)
   //
   if (rc != 0)
   {
-    fprintf(stderr, "corTestClient: MQTT broker on port %d refused the connection: %s\n",
-            ftMqttPort, mosquitto_connack_string(rc));
-    fflush(stderr);
-    ftMqttFailed = true;
+    mqttGiveUp("the MQTT broker refused the connection", mosquitto_connack_string(rc));
     return;
   }
 
-  mosquitto_subscribe(m, NULL, ftMqttTopic, 0);
+  int status = mosquitto_subscribe(m, NULL, ftMqttTopic, 0);
+
+  if (status != MOSQ_ERR_SUCCESS)
+    mqttGiveUp("cannot subscribe", mosquitto_strerror(status));
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// mqttOnSubscribe - the SUBACK. From here on, a publish on the topic arrives.
+// mqttOnSubscribe - the SUBACK. From here on, a publish on the topic arrives - unless the broker refused (0x80).
 //
 static void mqttOnSubscribe(struct mosquitto* m, void* ud, int mid, int qosCount, const int* grantedQos)
 {
-  (void) m; (void) ud; (void) mid; (void) qosCount; (void) grantedQos;
-  ftMqttSubscribed = true;
+  (void) m; (void) ud; (void) mid;
+
+  if ((qosCount > 0) && (grantedQos[0] >= 0x80))
+    mqttGiveUp("the MQTT broker refused the subscription", ftMqttTopic);
+  else
+    ftMqttSubscribed = true;
 }
 
 static void mqttOnMessage(struct mosquitto* m, void* ud, const struct mosquitto_message* msg)
@@ -1182,32 +1235,27 @@ static void mqttOnMessage(struct mosquitto* m, void* ud, const struct mosquitto_
   if (msg->retain)
     corTreeChildAdd(entry, corTreeBoolean(NULL, "retain", true));
 
-  // Try to parse payload as JSON; fall back to a string body.
-  char* payloadStr = (char*) malloc(msg->payloadlen + 1);
-  if (payloadStr == NULL) return;
-  memcpy(payloadStr, msg->payload, msg->payloadlen);
-  payloadStr[msg->payloadlen] = '\0';
-
-  // Store the payload as a string body — same shape as HTTP non-JSON
-  // bodies. Tests typically grep on the payload text directly.
-  corTreeChildAdd(entry, corTreeString(NULL, "body", payloadStr));
+  // The payload as a string body — same shape as HTTP non-JSON bodies. Tests typically grep on the
+  // payload text directly.
+  char* payloadStr = strndup((char*) msg->payload, msg->payloadlen);
+  corTreeChildAdd(entry, corTreeString(NULL, "body", (payloadStr != NULL) ? payloadStr : ""));
   free(payloadStr);
 
-  pthread_mutex_lock(&dumpMutex);
-  corTreeChildAdd(dumpArray, entry);
-  dumpCount++;
-  pthread_mutex_unlock(&dumpMutex);
+  dumpAdd(entry);
 }
 
 static void* mqttListenerThread(void* arg)
 {
   (void) arg;
 
-  if (mosquitto_lib_init() != MOSQ_ERR_SUCCESS)
-    return NULL;
+  mosquitto_lib_init();
 
   struct mosquitto* mosq = mosquitto_new(NULL, true, NULL);
-  if (mosq == NULL) return NULL;
+  if (mosq == NULL)
+  {
+    mqttGiveUp("no client", "out of memory");
+    return NULL;
+  }
 
   if (ftMqttUser != NULL)
     mosquitto_username_pw_set(mosq, ftMqttUser, ftMqttPass);
@@ -1246,22 +1294,19 @@ static void* mqttListenerThread(void* arg)
 
   if (rc != MOSQ_ERR_SUCCESS)
   {
-    fprintf(stderr, "corTestClient: no MQTT broker on port %d after 5s: %s\n",
-            ftMqttPort, mosquitto_strerror(rc));
-    fflush(stderr);
-    ftMqttFailed = true;
+    mqttGiveUp("no MQTT broker after 5s", mosquitto_strerror(rc));
     mosquitto_destroy(mosq);
     mosquitto_lib_cleanup();
     return NULL;
   }
 
   ftMqttConn = mosq;
-  mosquitto_loop_forever(mosq, -1, 1);
-  ftMqttConn = NULL;
+  rc = mosquitto_loop_forever(mosq, -1, 1);        // reconnects as needed: it returns on what no new connection helps
 
-  mosquitto_destroy(mosq);
-  mosquitto_lib_cleanup();
-  return NULL;
+  ftMqttSubscribed = false;
+  mqttGiveUp("the connection is lost for good", mosquitto_strerror(rc));
+
+  return NULL;                                     // the connection is kept: a POST /mqtt/publish may be using it
 }
 
 
@@ -1294,20 +1339,7 @@ static bool postBridgeServiceReply(void)
     return true;
   }
 
-  //
-  // The name and the sibling link come off for the render - the payload goes on
-  // the wire as the application's own JSON. Same two things that bite in
-  // postBridgePublish and in the broker's own outbound path.
-  //
-  static char rendered[16384];
-  char*       savedName = payloadP->name;
-  CorNode*    savedNext = payloadP->next;
-
-  payloadP->name = NULL;
-  payloadP->next = NULL;
-  corJsonFastRender(payloadP, rendered);
-  payloadP->name = savedName;
-  payloadP->next = savedNext;
+  char* rendered = valueRender(payloadP);
 
   pthread_mutex_lock(&ftServiceMutex);
 
@@ -1379,22 +1411,7 @@ static bool postMqttPublish(void)
     return true;
   }
 
-  static char rendered[16384];
-  const char* message = rendered;
-
-  if (payloadP != NULL)
-  {
-    char*    savedName = payloadP->name;
-    CorNode* savedNext = payloadP->next;
-
-    payloadP->name = NULL;
-    payloadP->next = NULL;
-    corJsonFastRender(payloadP, rendered);
-    payloadP->name = savedName;
-    payloadP->next = savedNext;
-  }
-  else
-    message = textP->value.s;
+  const char* message = (payloadP != NULL) ? valueRender(payloadP) : textP->value.s;
 
   int rc = mosquitto_publish(ftMqttConn, NULL, topicP->value.s, strlen(message), message, 1, false);
 
@@ -1462,8 +1479,8 @@ static char* pemSlurp(const char* path)
     return NULL;
   }
 
-  char* buf = (char*) malloc(size + 1);
-  size_t n = fread(buf, 1, size, f);
+  char*  buf = (char*) malloc(size + 1);
+  size_t n   = (buf != NULL) ? fread(buf, 1, size, f) : 0;
   fclose(f);
 
   if (n != (size_t) size)
@@ -1524,13 +1541,23 @@ int main(int argC, char* argV[])
   corRestAcceptAnyInputSet(true);
 
   // --httpsKey + --httpsCertificate → serve notifications over TLS
-  if ((ftHttpsKey != NULL) && (ftHttpsCert != NULL))
+  if ((ftHttpsKey == NULL) != (ftHttpsCert == NULL))
+  {
+    fprintf(stderr, "corTestClient: HTTPS needs both --httpsKey and --httpsCertificate\n");
+    return 1;
+  }
+
+  if (ftHttpsKey != NULL)
   {
     char* keyPem  = pemSlurp(ftHttpsKey);
     char* certPem = pemSlurp(ftHttpsCert);
 
     if ((keyPem == NULL) || (certPem == NULL))
+    {
+      free(keyPem);
+      free(certPem);
       return 1;
+    }
 
     corRestHttpsServerCredentialsSet(keyPem, certPem);
     COR_I("corTestClient serving HTTPS on port %u", ftPort);
@@ -1564,6 +1591,4 @@ int main(int argC, char* argV[])
 
   while (1)
     pause();
-
-  return 0;
 }

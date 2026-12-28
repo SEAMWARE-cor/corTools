@@ -25,7 +25,8 @@
 //     the request was DUE, not from when it went out - a slow answer delays the requests behind it,
 //     and they count that delay. Two builds compared at one rate, instead of each at the rate it
 //     reaches (which favours the faster build's p99 against itself).
-//     An http:// URL loads an HTTP server (GET, keep-alive, Content-Length bodies) - load mode only.
+//     An http:// URL loads an HTTP server (GET, keep-alive, Content-Length bodies) - load mode only. An
+//     answer without its length (chunked, or up to the end of the connection) counts as an error.
 //
 // Headers: --header 'Name: value', several separated by '|'.
 //
@@ -37,8 +38,9 @@
 //     broker WOULD have rendered: its JSON at --pretty spaces per indent (test brokers run with
 //     --pretty-print 2).
 //
-//   exit: 0 a response; 1 no response; 2 a usage error (the command line, a --payloadFile that cannot be
-//   read, an http:// URL outside load mode or not GET); 3 the payload is not JSON - a request only HTTP can carry
+//   exit: 0 a response (--paths: to one of them, at least; load mode: no errors); 1 no response; 2 a usage error (the
+//   command line, a --payloadFile that cannot be read, a --bodyFile that cannot be written, an http:// URL outside load
+//   mode or not GET) - but 1 for an option that corArgs refuses; 3 the payload is not JSON - a request only HTTP can carry
 //
 #define _GNU_SOURCE                                   // strcasestr
 #include <stdbool.h>                                  // bool
@@ -99,12 +101,12 @@ static CorArg argV[] =
 {
   { "--url",     NULL, CorArgString, _vp &url,         CorArgReq, NULL,              NULL,   NULL,          "cor://host:port" },
   { "--path",    NULL, CorArgString, _vp &path,        CorArgOpt, _vp "/ngsi-ld/v1/entities", NULL, NULL, "path and query" },
-  { "--verb",    "-X", CorArgString, _vp &verb,        CorArgOpt, _vp "GET",         NULL,   NULL,          "GET, POST, PATCH, PUT, DELETE" },
+  { "--verb",    "-X", CorArgString, _vp &verb,        CorArgOpt, _vp "GET",         NULL,   NULL,          "GET, POST, PATCH, PUT, DELETE, HEAD, OPTIONS" },
   { "--payload", NULL, CorArgString, _vp &payload,     CorArgOpt, NULL,              NULL,   NULL,          "request body (JSON)" },
   { "--payloadFile", NULL, CorArgString, _vp &payloadFile, CorArgOpt, NULL,          NULL,   NULL,          "request body (JSON), from a file - for a body too large for the command line" },
   { "--header",  "-H", CorArgString, _vp &headers,     CorArgOpt, NULL,              NULL,   NULL,          "'Name: value', several separated by '|'" },
   { "--conns",   "-c", CorArgUInt,   _vp &connections, CorArgOpt, _vp 0,             _vp 0,  _vp 1024,      "load mode: connections (0: one request)" },
-  { "--paths",   NULL, CorArgString, _vp &paths,       CorArgOpt, NULL,              NULL,   NULL,          "parallel mode: 'path|path|...', each sent at once, answers printed as they come" },
+  { "--paths",   NULL, CorArgString, _vp &paths,       CorArgOpt, NULL,              NULL,   NULL,          "parallel mode: 'path|path|...' (at most 32), each sent at once, answers printed as they come" },
   { "--duration",NULL, CorArgUInt,   _vp &seconds,     CorArgOpt, _vp 8,             _vp 1,  _vp 3600,      "load mode: seconds" },
   { "--sockets", NULL, CorArgUInt,   _vp &sockets,     CorArgOpt, _vp 0,             _vp 0,  _vp 1,         "parallel mode: 1 = every path on ONE connection (multiplexed), printed in the order the answers came; 0 = a thread and a connection each" },
   { "--rate",    NULL, CorArgUInt,   _vp &rate,        CorArgOpt, _vp 0,             _vp 0,  _vp 10000000,  "load mode: requests/second in all, on a schedule (0: as fast as answered)" },
@@ -119,19 +121,19 @@ static CorArg argV[] =
 
 // -----------------------------------------------------------------------------
 //
-// headerV - the --header option, split
+// headerV - the --header option, split; false: more than there is room for
 //
 static CorRestKeyValue headerV[32];
 static int             headerCount = 0;
 
-static void headersSplit(void)
+static bool headersSplit(void)
 {
   if (headers == NULL)
-    return;
+    return true;
 
   char* save = NULL;
 
-  for (char* h = strtok_r(headers, "|", &save); (h != NULL) && (headerCount < 32); h = strtok_r(NULL, "|", &save))
+  for (char* h = strtok_r(headers, "|", &save); h != NULL; h = strtok_r(NULL, "|", &save))
   {
     char* colon = strchr(h, ':');
 
@@ -143,10 +145,27 @@ static void headersSplit(void)
     while (*value == ' ')
       ++value;
 
+    if (headerCount == 32)
+      return false;
+
     headerV[headerCount].key   = h;
     headerV[headerCount].value = value;
     headerCount += 1;
   }
+
+  return true;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// noResponse - why there is none, and the exit status that says so
+//
+static int noResponse(const char* error)
+{
+  fprintf(stderr, "corRequest: %s\n", (error != NULL) ? error : "failed");
+  return ((error != NULL) && (strcmp(error, "the request body is not JSON") == 0)) ? 3 : 1;
 }
 
 
@@ -166,8 +185,8 @@ static int once(CorRestVerb v)
 
   if (corRestCorSend(url, v, path, headerV, headerCount, NULL, payload, timeoutMs, &ka, &resp, &error) == false)
   {
-    fprintf(stderr, "corRequest: %s\n", (error != NULL) ? error : "failed");
-    return 1;
+    corAllocBufferReset(&ka, false);
+    return noResponse(error);
   }
 
   printf("STATUS %d\n", resp.status);
@@ -206,28 +225,42 @@ static const char* reasonPhrase(int status)
   case 201: return "Created";
   case 202: return "Accepted";
   case 204: return "No Content";
+  case 206: return "Partial Content";
   case 207: return "Multi-Status";
   case 301: return "Moved Permanently";
   case 302: return "Found";
+  case 303: return "See Other";
   case 304: return "Not Modified";
+  case 307: return "Temporary Redirect";
+  case 308: return "Permanent Redirect";
   case 400: return "Bad Request";
   case 401: return "Unauthorized";
   case 403: return "Forbidden";
   case 404: return "Not Found";
   case 405: return "Method Not Allowed";
   case 406: return "Not Acceptable";
+  case 408: return "Request Timeout";
   case 409: return "Conflict";
+  case 410: return "Gone";
   case 411: return "Length Required";
   case 412: return "Precondition Failed";
   case 413: return "Content Too Large";
+  case 414: return "URI Too Long";
   case 415: return "Unsupported Media Type";
+  case 416: return "Range Not Satisfiable";
+  case 417: return "Expectation Failed";
   case 422: return "Unprocessable Content";
+  case 426: return "Upgrade Required";
+  case 428: return "Precondition Required";
   case 429: return "Too Many Requests";
+  case 431: return "Request Header Fields Too Large";
   case 500: return "Internal Server Error";
   case 501: return "Not Implemented";
   case 502: return "Bad Gateway";
   case 503: return "Service Unavailable";
   case 504: return "Gateway Timeout";
+  case 505: return "HTTP Version Not Supported";
+  case 507: return "Insufficient Storage";
   case 508: return "Loop Detected";
   default:  return "Unknown";
   }
@@ -253,11 +286,8 @@ static int curlOnce(CorRestVerb v)
 
   if (corRestCorSend(url, v, path, headerV, headerCount, NULL, payload, timeoutMs, &ka, &resp, &error) == false)
   {
-    if ((error != NULL) && (strcmp(error, "the request body is not JSON") == 0))
-      return 3;
-
-    fprintf(stderr, "corRequest: %s\n", (error != NULL) ? error : "failed");
-    return 1;
+    corAllocBufferReset(&ka, false);
+    return noResponse(error);
   }
 
   //
@@ -304,21 +334,57 @@ static int curlOnce(CorRestVerb v)
   if (resp.status != 204)
     printf("Content-Length: %d\n", bodyLen);
 
+  int status = 0;
+
   if (bodyFile != NULL)
   {
     FILE* fP = fopen(bodyFile, "w");
+    bool  ok = (fP != NULL) && ((bodyLen == 0) || (fwrite(body, 1, bodyLen, fP) == (size_t) bodyLen));
 
-    if (fP != NULL)
+    if ((fP != NULL) && (fclose(fP) != 0))
+      ok = false;
+
+    if (ok == false)
     {
-      if (bodyLen > 0)
-        fwrite(body, 1, bodyLen, fP);
-      fclose(fP);
+      fprintf(stderr, "corRequest: cannot write %s\n", bodyFile);
+      status = 2;
     }
   }
 
   corAllocBufferReset(&ka, false);
-  return 0;
+  return status;
 }
+
+
+
+// -----------------------------------------------------------------------------
+//
+// memory, threadStart - what no mode can do without: out of either ends the program
+//
+static void* memory(size_t size)
+{
+  void* p = malloc(size);
+
+  if (p == NULL)
+  {
+    fprintf(stderr, "corRequest: out of memory (%zu bytes)\n", size);
+    exit(1);
+  }
+
+  return p;
+}
+
+static void threadStart(pthread_t* tidP, void* (*func)(void*), void* arg)
+{
+  int error = pthread_create(tidP, NULL, func, arg);
+
+  if (error != 0)
+  {
+    fprintf(stderr, "corRequest: cannot start a thread: %s\n", strerror(error));
+    exit(1);
+  }
+}
+
 
 
 // -----------------------------------------------------------------------------
@@ -336,6 +402,7 @@ typedef struct Parallel
   CorRestVerb      verb;
   const char*      path;
   int              index;
+  bool             ok;        // there was a response
 } Parallel;
 
 static pthread_mutex_t printMutex = PTHREAD_MUTEX_INITIALIZER;
@@ -346,18 +413,18 @@ static void* parallelOne(void* arg)
   CorAlloc           ka;
   char               kaBuf[16 * 1024];
   CorRestCorResponse resp;
-  const char*        error;
+  const char*        error = NULL;
 
   corAllocBufferInit(&ka, kaBuf, sizeof(kaBuf), 64 * 1024, NULL, "corRequest parallel");
   usleep(pP->index * 100000);
 
-  bool ok = corRestCorSend(url, pP->verb, pP->path, headerV, headerCount, NULL, payload, timeoutMs, &ka, &resp, &error);
+  pP->ok = corRestCorSend(url, pP->verb, pP->path, headerV, headerCount, NULL, payload, timeoutMs, &ka, &resp, &error);
 
   pthread_mutex_lock(&printMutex);
-  if (ok == true)
+  if (pP->ok == true)
     printf("%d %s\n", resp.status, pP->path);
   else
-    printf("ERROR %s: %s\n", pP->path, error);
+    printf("ERROR %s: %s\n", pP->path, (error != NULL) ? error : "failed");
   fflush(stdout);
   pthread_mutex_unlock(&printMutex);
 
@@ -384,6 +451,7 @@ static int parallelOneSocket(CorRestVerb v, Parallel* pV, int n)
   static char  kaBuf[64 * 1024];
   CorAlloc     ka;
   OneSocket    oV[32];
+  bool         answered = false;
 
   corAllocBufferInit(&ka, kaBuf, sizeof(kaBuf), 64 * 1024, NULL, "corRequest one socket");
 
@@ -415,6 +483,7 @@ static int parallelOneSocket(CorRestVerb v, Parallel* pV, int n)
         best = i;
     }
 
+    answered = answered || oV[best].ok;
     if (oV[best].ok == true)
       printf("%d %s\n", oV[best].resp.status, oV[best].path);
     else
@@ -423,7 +492,7 @@ static int parallelOneSocket(CorRestVerb v, Parallel* pV, int n)
   }
 
   corAllocBufferReset(&ka, false);
-  return 0;
+  return (answered == true) ? 0 : 1;
 }
 
 static int parallel(CorRestVerb v)
@@ -432,8 +501,13 @@ static int parallel(CorRestVerb v)
   int       n    = 0;
   char*     save = NULL;
 
-  for (char* p = strtok_r(paths, "|", &save); (p != NULL) && (n < 32); p = strtok_r(NULL, "|", &save))
+  for (char* p = strtok_r(paths, "|", &save); p != NULL; p = strtok_r(NULL, "|", &save))
   {
+    if (n == 32)
+    {
+      fprintf(stderr, "corRequest: more than 32 paths\n");
+      return 2;
+    }
     pV[n].verb  = v;
     pV[n].path  = p;
     pV[n].index = n;
@@ -443,12 +517,17 @@ static int parallel(CorRestVerb v)
   if (sockets == 1)
     return parallelOneSocket(v, pV, n);
 
-  for (int i = 0; i < n; i++)
-    pthread_create(&pV[i].tid, NULL, parallelOne, &pV[i]);
-  for (int i = 0; i < n; i++)
-    pthread_join(pV[i].tid, NULL);
+  bool answered = false;
 
-  return 0;
+  for (int i = 0; i < n; i++)
+    threadStart(&pV[i].tid, parallelOne, &pV[i]);
+  for (int i = 0; i < n; i++)
+  {
+    pthread_join(pV[i].tid, NULL);
+    answered = answered || pV[i].ok;
+  }
+
+  return (answered == true) ? 0 : 1;
 }
 
 
@@ -489,13 +568,17 @@ static bool httpUrl(void)
     return false;
 
   const char* hostP = url + 7;
-  const char* colon = strchr(hostP, ':');
-  const char* slash = strchr(hostP, '/');
-  int         hLen  = (int) ((colon != NULL) ? colon - hostP : (slash != NULL) ? slash - hostP : (long) strlen(hostP));
+  int         aLen  = (int) strcspn(hostP, "/?#");                    // host[:port], nothing of a path
+  const char* colon = memchr(hostP, ':', aLen);
+  int         hLen  = (colon != NULL) ? (int) (colon - hostP) : aLen;
+  int         pLen  = (colon != NULL) ? aLen - hLen - 1 : 0;
+
+  if (hLen >= (int) sizeof(httpHost))
+    hLen = sizeof(httpHost) - 1;
 
   snprintf(httpHost, sizeof(httpHost), "%.*s", hLen, hostP);
-  if (colon != NULL)
-    snprintf(httpPort, sizeof(httpPort), "%ld", strtol(colon + 1, NULL, 10));
+  if (pLen > 0)
+    snprintf(httpPort, sizeof(httpPort), "%.*s", (pLen < 15) ? pLen : 15, colon + 1);
   else
     snprintf(httpPort, sizeof(httpPort), "80");
 
@@ -503,7 +586,7 @@ static bool httpUrl(void)
   for (int i = 0; i < headerCount; i++)
     size += (int) (strlen(headerV[i].key) + strlen(headerV[i].value) + 4);
 
-  httpRequest    = malloc(size);
+  httpRequest    = memory(size);
   httpRequestLen = snprintf(httpRequest, size, "GET %s HTTP/1.1\r\nHost: %s:%s\r\n", path, httpHost, httpPort);
   for (int i = 0; i < headerCount; i++)
     httpRequestLen += snprintf(httpRequest + httpRequestLen, size - httpRequestLen, "%s: %s\r\n", headerV[i].key, headerV[i].value);
@@ -526,6 +609,7 @@ static int httpConnect(void)
   memset(&hints, 0, sizeof(hints));
   hints.ai_family   = AF_INET;
   hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags    = AI_NUMERICSERV;                 // a port that is no number is an error
 
   if (getaddrinfo(httpHost, httpPort, &hints, &aiP) != 0)
     return -1;
@@ -541,8 +625,12 @@ static int httpConnect(void)
 
   if (fd >= 0)
   {
-    int one = 1;
+    int            one = 1;
+    struct timeval tv  = { timeoutMs / 1000, (timeoutMs % 1000) * 1000 };
+
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET,  SO_RCVTIMEO, &tv,  sizeof(tv));
+    setsockopt(fd, SOL_SOCKET,  SO_SNDTIMEO, &tv,  sizeof(tv));
   }
 
   return fd;
@@ -561,7 +649,7 @@ static int httpGet(Worker* wP)
 
   for (int sent = 0; sent < httpRequestLen; )
   {
-    ssize_t n = write(wP->httpFd, httpRequest + sent, httpRequestLen - sent);
+    ssize_t n = send(wP->httpFd, httpRequest + sent, httpRequestLen - sent, MSG_NOSIGNAL);   // the peer gone: EPIPE, no signal
 
     if ((n < 0) && (errno == EINTR))
       continue;
@@ -570,11 +658,12 @@ static int httpGet(Worker* wP)
     sent += (int) n;
   }
 
-  int   got     = 0;
-  int   status  = -1;
-  long  total   = -1;                                // header + body, once the header is in
+  int   got    = 0;
+  int   status = -1;
+  bool  closes = false;                              // "Connection: close" - the next request needs another connection
+  long  left   = -1;                                 // what is left of the body, once the header is in - read, and not kept
 
-  while ((total < 0) || (got < total))
+  while (left != 0)
   {
     if (got >= HTTP_BUF - 1)
       goto broken;
@@ -586,25 +675,42 @@ static int httpGet(Worker* wP)
     if (n <= 0)
       goto broken;
 
+    if (left > 0)
+    {
+      left = (n < left) ? left - n : 0;
+      continue;
+    }
+
     got += (int) n;
     wP->httpBuf[got] = 0;
 
-    if (total < 0)
-    {
-      char* end = strstr(wP->httpBuf, "\r\n\r\n");
+    char* end = strstr(wP->httpBuf, "\r\n\r\n");
 
-      if (end == NULL)
-        continue;
+    if (end == NULL)
+      continue;
 
-      status = (int) strtol(wP->httpBuf + 9, NULL, 10);   // "HTTP/1.1 200"
+    if (strncmp(wP->httpBuf, "HTTP/1.", 7) != 0)
+      goto broken;
 
-      long  len = 0;
-      char* clP = strcasestr(wP->httpBuf, "\r\nContent-Length:");
-      if ((clP != NULL) && (clP < end))
-        len = strtol(clP + 17, NULL, 10);
+    end[2] = 0;                                      // the header, alone: what is looked for is not found in the body
+    status = (int) strtol(wP->httpBuf + 9, NULL, 10);   // "HTTP/1.1 200"
 
-      total = (end + 4 - wP->httpBuf) + len;
-    }
+    char* clP = strcasestr(wP->httpBuf, "\r\nContent-Length:");
+    long  len = (clP != NULL) ? strtol(clP + 17, NULL, 10) : 0;
+
+    if ((len < 0) || ((clP == NULL) && (status != 204) && (status != 304)))
+      goto broken;
+
+    closes = (strcasestr(wP->httpBuf, "\r\nConnection: close") != NULL);
+    got   -= (int) (end + 4 - wP->httpBuf);
+    left   = (got < len) ? len - got : 0;
+    got    = 0;
+  }
+
+  if (closes == true)
+  {
+    close(wP->httpFd);
+    wP->httpFd = -1;
   }
 
   return status;
@@ -627,7 +733,7 @@ static void* worker(void* arg)
 {
   Worker*            wP = (Worker*) arg;
   CorAlloc           ka;
-  char*              kaBuf = malloc(64 * 1024);
+  char*              kaBuf = memory(64 * 1024);
   CorRestCorResponse resp;
   const char*        error;
 
@@ -700,20 +806,22 @@ static int doubleCompare(const void* a, const void* b)
 
 static int load(CorRestVerb v)
 {
-  Worker* wV     = calloc(connections, sizeof(Worker));
+  Worker* wV     = memory(connections * sizeof(Worker));
   long    latMax = 4000000 / connections + 1000;
   double  start  = now();
+
+  memset(wV, 0, connections * sizeof(Worker));
 
   for (unsigned int i = 0; i < connections; i++)
   {
     wV[i].verb   = v;
     wV[i].endAt  = start + seconds;
     wV[i].latMax = latMax;
-    wV[i].latV   = malloc(latMax * sizeof(double));
+    wV[i].latV   = memory(latMax * sizeof(double));
     wV[i].httpFd   = -1;
-    wV[i].httpBuf  = (httpRequest != NULL) ? malloc(HTTP_BUF) : NULL;
+    wV[i].httpBuf  = (httpRequest != NULL) ? memory(HTTP_BUF) : NULL;
     wV[i].interval = (rate > 0) ? (double) connections / rate : 0;
-    pthread_create(&wV[i].tid, NULL, worker, &wV[i]);
+    threadStart(&wV[i].tid, worker, &wV[i]);
   }
 
   long done = 0, errors = 0, kept = 0;
@@ -727,7 +835,7 @@ static int load(CorRestVerb v)
   }
 
   double  elapsed = now() - start;
-  double* allV    = malloc((kept + 1) * sizeof(double));
+  double* allV    = memory((kept + 1) * sizeof(double));
   long    n       = 0;
 
   for (unsigned int i = 0; i < connections; i++)
@@ -767,21 +875,31 @@ int main(int argC, char* argV_[])
   if (corLogInit("corRequest", "/tmp", false, NULL, "0-255", corArgsBuiltinVerbose, false) != 0)
     return 2;
 
-  headersSplit();
+  CorRestVerb v = corRestVerbFromString(verb);
+
+  if (v == CorVerbs)
+  {
+    fprintf(stderr, "corRequest: no such verb: %s\n", verb);
+    return 2;
+  }
+
+  if (headersSplit() == false)
+  {
+    fprintf(stderr, "corRequest: more than 32 headers\n");
+    return 2;
+  }
 
   if (payloadFile != NULL)
   {
     int len;
 
-    if (corFileRead((char*) "", payloadFile, &payload, &len) != 0)
+    if (corFileRead((char*) ((payloadFile[0] == '/') ? "" : "."), payloadFile, &payload, &len) != 0)
     {
       fprintf(stderr, "corRequest: cannot read %s\n", payloadFile);
       return 2;
     }
   }
   corRestCorInit(&ldBinCodec, ldBinNamespaceV, ldBinNamespaces, CorTermLast);
-
-  CorRestVerb v = corRestVerbFromString(verb);
 
   if (paths != NULL)
     return parallel(v);
