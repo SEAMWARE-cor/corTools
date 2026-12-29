@@ -1,0 +1,10 @@
+#
+# glibc keeps a thread's resolver configuration until the thread ends: corTestClient's MQTT thread never does
+#
+{
+   resolverOfARunningThread
+   Memcheck:Leak
+   match-leak-kinds: definite
+   ...
+   fun:__resolv_conf_load
+}

@@ -21,7 +21,7 @@
 //
 #include <stdbool.h>                                  // bool
 #include <stdio.h>                                    // fprintf, snprintf
-#include <stdlib.h>                                   // atoi
+#include <stdlib.h>                                   // strtol
 #include <string.h>                                   // strcmp, strncmp, strstr, strtok_r
 
 #include <mongoc/mongoc.h>                            // mongoc_*
@@ -81,7 +81,15 @@ int main(int argC, char* argV[])
 
     if (val == NULL)                               return usage("an option without its value");
     if      (strcmp(opt, "--host")        == 0)    host        = val;
-    else if (strcmp(opt, "--port")        == 0)    port        = atoi(val);
+    else if (strcmp(opt, "--port")        == 0)
+    {
+      char* end;
+      long  number = strtol(val, &end, 10);
+
+      if ((end == val) || (*end != 0) || (number < 1) || (number > 65535))
+        return usage("--port is a number, 1-65535");
+      port = (int) number;
+    }
     else if (strcmp(opt, "--db")          == 0)    db          = val;
     else if (strcmp(opt, "--collections") == 0)    collections = argV[i + 1];
     else if (strcmp(opt, "--prefix")      == 0)    prefix      = val;
@@ -91,11 +99,14 @@ int main(int argC, char* argV[])
   }
 
   if ((db == NULL) == (prefix == NULL))            return usage("one of --db and --prefix");
+  if ((db != NULL) && (db[0] == 0))               return usage("--db needs a name");
   if ((collections != NULL) && (db == NULL))      return usage("--collections goes with --db");
   if ((contains != NULL) && (prefix == NULL))     return usage("--contains goes with --prefix");
 
   char uri[512];
-  snprintf(uri, sizeof(uri), "mongodb://%s:%d/?appname=corMongoDrop&serverSelectionTimeoutMS=5000", host, port);
+  int  uriLen = snprintf(uri, sizeof(uri), "mongodb://%s:%d/?appname=corMongoDrop&serverSelectionTimeoutMS=5000", host, port);
+
+  if (uriLen >= (int) sizeof(uri))                 return usage("--host is too long");
 
   mongoc_init();
 

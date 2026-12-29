@@ -21,3 +21,19 @@ or on its own, once the libraries are built:
     make COR_HTTP_SERVER=builtin di  # against a corRest built with the builtin HTTP server
 
 Needs libmicrohttpd (or the builtin server's corHttp), OpenSSL and libmosquitto; libmongoc for `corMongoDrop`, which is skipped without it.
+
+## Unit tests
+
+    make unit-test             # all of them (T=<text>: only those with the text in <file>.<test>)
+    make test-san              # the same under the address and undefined-behaviour sanitizers
+    make test-valgrind         # under valgrind: an error or a leak fails the test it is in
+    make coverage              # the lines of each tool, and how many of them the tests ran
+
+`test/<tool>Test.c`, on corBase's runner (corBase's README, "Unit tests"): each tool run with a command line, against
+what it talks to - a cor:// server (corRest's) and a scripted HTTP server for `corRequest`; an HTTP and HTTPS client, a
+scripted MQTT broker and a bridge plugin (`test/fakeBridge.c`) for `corTestClient`. Every port is one the system gives.
+
+`corMongoDrop`'s tests are not linked with libmongoc: they have functions of their own in its place, that print what
+would be dropped. No test can reach a MongoDB, and they run also where libmongoc is not installed.
+
+CI runs all of it for every pull request, on x86-64 and ARM.
